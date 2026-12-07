@@ -1,0 +1,638 @@
+---
+title: "Predicting NFL Career Success from Combine Results"
+author: "Jacob Sciamanna, Jordan Hemley, Marcus Mann"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: yes
+    toc_float: yes
+    number_sections: yes
+    theme: flatly
+    code_folding: show
+  pdf_document:
+    toc: yes
+subtitle: IST 707 Final Project — Clustering and Supervised Modeling
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 8, fig.height = 5)
+```
+
+```{r packages}
+#install.packages(c("dplyr", "tidyr", "readr", "ggplot2", "cluster", "ranger", "pROC", "knitr"))
+library(dplyr)
+library(tidyr)
+library(readr)
+library(ggplot2)
+library(cluster)  
+library(ranger)    
+library(pROC)      
+library(knitr)     
+
+set.seed(707)
+
+
+
+
+```
+
+# Overview
+
+This analysis uses NFL Combine results merged with draft and career data (from `02_merge_data.R`) to answer two questions:
+
+1. **Are there distinct athletic archetypes among Combine participants, and do they differ in career outcomes?** (unsupervised — k-means clustering)
+2. **Can Combine results predict which players become multi-year NFL starters?** (supervised — logistic regression and random forest)
+
+## Problem, stakeholders and significance
+
+NFL scouting departments must allocate limited draft capital among prospects whose future performance is uncertain. The Combine provides standardized athletic measurements, but a fast sprint or strong jump does not necessarily translate into sustained NFL production. Our goal is to determine when these measurements are useful and whether they improve predictions beyond the information represented by draft position. For scouts, general managers and personnel analysts, this distinction matters: a measurable trait that predicts success before the draft may offer little additional information after selection. The results can help prioritize further film review and identify where additional data collection is more valuable than another athletic metric. Draft position is a post-selection benchmark, not an input available before the draft, and this study evaluates prediction rather than causal effects.
+
+## Related work
+
+Kuzmits and Adams (2008) examined the relationship between Combine tests and NFL performance and found limited predictive utility. Their work motivates evaluating athletic testing against actual professional outcomes rather than assuming that physical ability translates directly into production. Massey and Thaler (2013) studied the valuation of NFL draft selections and documented inefficiencies in the draft market. Their work motivates treating draft position as an informative but imperfect benchmark. Our study extends these questions by comparing athletic profiles across positions and evaluating whether Combine data improves held-out predictions over a draft-only model.
+
+The modeling methods also build on established machine learning research. Breiman (2001) introduced random forests, which can capture nonlinear relationships and interactions without specifying them in advance. Chen and Guestrin (2016) developed XGBoost, a regularized tree boosting system that provides a useful alternative to random forests. Rousseeuw (1987) introduced silhouette analysis as a way to assess cluster separation. We use these methods to distinguish descriptive athletic profiles from genuinely useful predictive information.
+
+# Data Preparation
+
+```{r load}
+nfl <- read_csv("nfl_combine_career_data.csv", na = c("NA", ""), show_col_types = FALSE)
+dim(nfl)
+```
+
+## Cleaning decisions
+
+- **Height** is stored as text ("6-4") and is converted to inches.
+- **Positions** are collapsed from ~25 labels into 9 groups. Kickers, punters, and long snappers are dropped because Combine drills are not relevant to them.
+- **Only 2000–2019 draft classes** are kept. Players from 2020 onward have not had enough seasons for "success" to be known.
+- **Undrafted players** do not appear in the draft table, so their career stats are set to 0. This is a limitation: some undrafted free agents did have NFL careers.
+
+```{r clean}
+ht_to_in <- function(h) {
+  parts <- strsplit(as.character(h), "-")
+  sapply(parts, function(p) if (length(p) == 2) as.numeric(p[1]) * 12 + as.numeric(p[2]) else NA_real_)
+}
+
+pos_groups <- c(
+  QB = "QB", RB = "RB", FB = "RB", WR = "WR", TE = "TE",
+  OT = "OL", OG = "OL", G = "OL", C = "OL", OL = "OL",
+  DT = "DL", DL = "DL", DE = "EDGE", EDGE = "EDGE",
+  OLB = "LB", ILB = "LB", LB = "LB",
+  CB = "DB", S = "DB", SAF = "DB", DB = "DB"
+)
+
+drills <- c("ht_in", "wt", "forty", "bench", "vertical", "broad_jump", "cone", "shuttle")
+
+nfl_clean <- nfl %>%
+  mutate(
+    ht_in     = ht_to_in(ht),
+    across(c(wt, forty, bench, vertical, broad_jump, cone, shuttle,
+             round, pick, w_av, games, seasons_started, probowls), as.numeric),
+    pos_group = unname(pos_groups[pos])
+  ) %>%
+  filter(!is.na(pos_group)) %>%
+  filter(season.x >= 2000, season.x <= 2019) %>%
+  mutate(
+    drafted = as.integer(!is.na(round)),
+    across(c(w_av, games, seasons_started, probowls), ~ replace_na(.x, 0)),
+    success = factor(ifelse(seasons_started >= 3, "yes", "no"), levels = c("no", "yes"))
+  )
+
+nrow(nfl_clean)
+```
+
+## Defining success
+
+The target variable is **success = became a starter for 3 or more seasons**.
+
+```{r target}
+nfl_clean %>%
+  count(success) %>%
+  mutate(pct = round(n / sum(n) * 100, 1)) %>%
+  kable(caption = "Overall success rate")
+
+nfl_clean %>%
+  group_by(pos_group) %>%
+  summarise(n = n(), pct_starter = round(mean(success == "yes") * 100, 1)) %>%
+  arrange(desc(pct_starter)) %>%
+  kable(caption = "Success rate by position group")
+```
+
+## Position-adjusted drill scores
+
+A 4.6-second 40-yard dash is elite for a defensive tackle and slow for a cornerback. To compare players fairly, every drill is converted to a **z-score within the player's position group**.
+
+```{r zscores}
+nfl_clean <- nfl_clean %>%
+  group_by(pos_group) %>%
+  mutate(across(all_of(drills),
+                ~ (.x - mean(.x, na.rm = TRUE)) / sd(.x, na.rm = TRUE),
+                .names = "{.col}_z")) %>%
+  ungroup()
+```
+
+## Missing drill results
+
+Many players skip some drills, so missingness is substantial for bench, cone, and shuttle.
+
+```{r missing}
+nfl_clean %>%
+  summarise(across(all_of(drills), ~ round(mean(is.na(.x)) * 100, 1))) %>%
+  pivot_longer(everything(), names_to = "drill", values_to = "pct_missing") %>%
+  kable(caption = "Percent missing by drill")
+```
+
+Each missing value is flagged with an indicator (skipping a drill can itself be a signal), then filled with z = 0, the average for that player's position. Timed drills are sign-flipped so that **higher always means better** in the cluster profiles.
+
+```{r impute}
+z_cols <- paste0(drills, "_z")
+
+nfl_clean <- nfl_clean %>%
+  mutate(across(all_of(drills), ~ as.integer(is.na(.x)), .names = "{.col}_miss")) %>%
+  mutate(across(all_of(z_cols), ~ replace_na(.x, 0))) %>%
+  mutate(speed_z    = -forty_z,
+         cone_zr    = -cone_z,
+         shuttle_zr = -shuttle_z)
+```
+
+# Statistical Analyses
+
+These five analyses test the assumptions behind the models and show which relationships in the data are strong enough to matter.
+
+```{r stats-data}
+# Position-adjusted z-scores with imputed values set back to NA,
+# so the tests below use only drills players actually ran
+drill_z_obs <- nfl_clean
+for (dv in drills) {
+  drill_z_obs[[paste0(dv, "_obs")]] <- ifelse(nfl_clean[[paste0(dv, "_miss")]] == 1, NA,
+                                              nfl_clean[[paste0(dv, "_z")]])
+}
+```
+
+## Analysis 1: 40-yard dash by position (one-way ANOVA)
+
+This analysis tests whether raw 40 times differ by position. It matters because if they do, comparing a lineman's 40 to a cornerback's is meaningless, which is why every model uses position-adjusted z-scores.
+
+```{r anova-forty}
+nfl_clean %>%
+  filter(!is.na(forty)) %>%
+  group_by(pos_group) %>%
+  summarise(n = n(), mean_forty = mean(forty), sd_forty = sd(forty), mean_weight = mean(wt, na.rm = TRUE)) %>%
+  arrange(mean_forty) %>%
+  mutate(across(where(is.double), ~ round(.x, 2))) %>%
+  kable(caption = "40-yard dash and weight by position group")
+
+aov_forty <- aov(forty ~ pos_group, data = nfl_clean)
+summary(aov_forty)
+
+# Effect size: share of 40-time variation explained by position
+ss <- summary(aov_forty)[[1]][["Sum Sq"]]
+cat("Eta-squared:", round(ss[1] / sum(ss), 3), "\n")
+```
+
+## Analysis 2: Correlation between drills (Pearson)
+
+This analysis shows how strongly the drills move together, before and after adjusting for position. It matters because highly correlated drills measure the same trait, so a model gains little from including all of them, and raw correlations are inflated by body size.
+
+```{r correlation}
+corr_vars <- c("forty", "vertical", "broad_jump",
+               "bench", "cone", "shuttle", "wt")
+
+raw_corr <- cor(
+  nfl_clean[, corr_vars],
+  use = "pairwise.complete.obs"
+)
+
+kable(round(raw_corr, 2),
+      caption = "Raw drill correlations (all positions pooled)")
+
+adj_corr <- cor(
+  drill_z_obs[, paste0(corr_vars, "_obs")],
+  use = "pairwise.complete.obs"
+)
+
+dimnames(adj_corr) <- list(corr_vars, corr_vars)
+
+kable(round(adj_corr, 2),
+      caption = "Position-adjusted drill correlations")
+
+heatmap(
+  adj_corr,
+  Rowv = NA,
+  Colv = NA,
+  scale = "none",
+  col = colorRampPalette(
+    c("#2F5D8C", "white", "#2E7D4F")
+  )(100),
+  breaks = seq(-1, 1, length.out = 101),
+  margins = c(8, 8),
+  main = "Position-adjusted drill correlations"
+)
+```
+
+## Analysis 3: Starters vs non-starters on each drill (Welch t-tests)
+
+This analysis compares the average position-adjusted drill score of players who became multi-year starters with those who did not. It matters because it shows which individual drills separate future starters from everyone else, and Cohen's d shows how large each gap is.
+
+```{r ttests}
+ttest_tbl <- lapply(drills, function(dv) {
+  x <- drill_z_obs[[paste0(dv, "_obs")]]
+  yes <- x[nfl_clean$success == "yes" & !is.na(x)]
+  no  <- x[nfl_clean$success == "no"  & !is.na(x)]
+  tt <- t.test(yes, no)                       # Welch's t-test (unequal variances)
+  sp <- sqrt(((length(yes) - 1) * var(yes) + (length(no) - 1) * var(no)) /
+               (length(yes) + length(no) - 2))
+  data.frame(drill = dv,
+             n_starters = length(yes), n_other = length(no),
+             mean_starters = round(mean(yes), 3), mean_other = round(mean(no), 3),
+             t = round(unname(tt$statistic), 2),
+             p_value = signif(tt$p.value, 3),
+             cohens_d = round((mean(yes) - mean(no)) / sp, 2))
+}) %>% bind_rows() %>% arrange(desc(abs(cohens_d)))
+
+kable(ttest_tbl, caption = "Welch t-tests: starters vs non-starters (position-adjusted z-scores)")
+```
+
+For the 40, cone, and shuttle, lower times are better, so a negative difference means starters were faster.
+
+## Analysis 4: Success rate by position (chi-square test)
+
+This analysis tests whether the chance of becoming a multi-year starter depends on position. It matters because a position with a low base rate, like running back, will look like a "bust" position in any model unless position is included as a feature.
+
+```{r chisq-position}
+pos_tab <- table(nfl_clean$pos_group, nfl_clean$success)
+pos_chi <- chisq.test(pos_tab)
+pos_chi
+
+cramers_v <- sqrt(unname(pos_chi$statistic) / (sum(pos_tab) * (min(dim(pos_tab)) - 1)))
+cat("Cramer's V:", round(cramers_v, 3), "\n")
+
+nfl_clean %>%
+  group_by(pos_group) %>%
+  summarise(pct_starter = mean(success == "yes") * 100) %>%
+  ggplot(aes(reorder(pos_group, pct_starter), pct_starter)) +
+  geom_col(fill = "#3E9B63") +
+  geom_hline(yintercept = mean(nfl_clean$success == "yes") * 100, linetype = "dashed") +
+  coord_flip() +
+  labs(title = "Multi-year starter rate by position (dashed = overall 29%)",
+       x = NULL, y = "% who started 3+ seasons") +
+  theme_minimal()
+```
+
+## Analysis 5: Draft position vs career value (Spearman correlation and Kruskal-Wallis)
+
+This analysis measures how closely draft position tracks career value for drafted players, compared with the strongest single drill. It matters because it explains why adding draft pick to the models lifts accuracy so much: teams' draft order already captures most of what predicts a career.
+
+```{r draft-value}
+drafted_only <- nfl_clean %>% filter(drafted == 1)
+
+cor.test(drafted_only$pick, drafted_only$w_av, method = "spearman", exact = FALSE)
+ran_forty <- drafted_only %>% filter(forty_miss == 0)
+cor.test(ran_forty$forty_z, ran_forty$w_av, method = "spearman", exact = FALSE)
+
+drafted_only %>%
+  group_by(round) %>%
+  summarise(n = n(),
+            pct_starter = round(mean(success == "yes") * 100, 1),
+            median_w_av = median(w_av),
+            pct_probowl = round(mean(probowls > 0) * 100, 1)) %>%
+  kable(caption = "Career outcomes by draft round")
+
+kruskal.test(w_av ~ factor(round), data = drafted_only)
+```
+
+
+# Clustering: Athletic Archetypes
+
+K-means clustering groups players by their position-adjusted athletic profile.
+
+```{r clust-data}
+clust_vars <- c("speed_z", "vertical_z", "broad_jump_z", "bench_z",
+                "wt_z", "cone_zr", "shuttle_zr")
+clust_data <- nfl_clean %>% select(all_of(clust_vars))
+```
+
+## Choosing the number of clusters
+
+```{r choose-k}
+k_range <- 2:8
+wss <- sapply(k_range, function(k) kmeans(clust_data, k, nstart = 25)$tot.withinss)
+
+sil_sample <- sample(nrow(clust_data), min(3000, nrow(clust_data)))
+d_sample   <- dist(clust_data[sil_sample, ])
+sil <- sapply(k_range, function(k) {
+  km <- kmeans(clust_data, k, nstart = 25)
+  mean(silhouette(km$cluster[sil_sample], d_sample)[, 3])
+})
+
+k_eval <- data.frame(k = k_range, wss = round(wss), silhouette = round(sil, 3))
+kable(k_eval, caption = "Elbow and silhouette by k")
+
+ggplot(k_eval, aes(k, wss)) + geom_line() + geom_point() +
+  labs(title = "Elbow plot", y = "Total within-cluster sum of squares") +
+  theme_minimal()
+```
+
+k = 2 has the highest silhouette (0.19), but two groups are too coarse to describe athletes usefully. k = 4 was chosen because its groups are easy to interpret and its silhouette (0.15) is close to the best. A low silhouette is expected here: athleticism is a continuum rather than a set of sharply separated groups, so the clusters are best read as **interpretable profiles**.
+
+## Cluster profiles
+
+```{r kmeans}
+km <- kmeans(clust_data, centers = 4, nstart = 50)
+nfl_clean$cluster <- factor(km$cluster)
+
+cluster_profile <- nfl_clean %>%
+  group_by(cluster) %>%
+  summarise(
+    n            = n(),
+    speed        = mean(speed_z),
+    vertical     = mean(vertical_z),
+    broad        = mean(broad_jump_z),
+    bench        = mean(bench_z),
+    weight       = mean(wt_z),
+    pct_drafted  = mean(drafted) * 100,
+    avg_pick     = mean(pick, na.rm = TRUE),
+    pct_starter  = mean(success == "yes") * 100,
+    avg_w_av     = mean(w_av),
+    pct_probowl  = mean(probowls > 0) * 100
+  ) %>%
+  mutate(across(where(is.numeric), ~ round(.x, 2)))
+
+kable(cluster_profile, caption = "Athletic profile and career outcomes by cluster")
+```
+
+**Interpretation.** Cluster numbers can change between runs, so clusters are matched by their profile:
+
+| Archetype | Profile | Starter rate |
+|---|---|---|
+| Explosive athletes | Fast, big jumps, lighter for position | 40% |
+| Big & strong | Heaviest for position, top bench press | 32% |
+| Light & quick | Lightest, slightly fast, average jumps | 27% |
+| Slow movers | Slowest 40, weakest jumps and agility | 18% |
+
+## Is cluster related to success?
+
+```{r chisq}
+chisq.test(table(nfl_clean$cluster, nfl_clean$success))
+```
+
+## Does the archetype effect survive controlling for draft pick?
+
+Explosive athletes were also drafted much earlier, so their higher starter rate could simply reflect draft position. This logistic regression compares each archetype with slow movers, first adjusting only for position and then also adjusting for draft pick.
+
+```{r archetype-vs-pick}
+# Name clusters by profile so labels are stable across runs
+prof <- nfl_clean %>% group_by(cluster) %>%
+  summarise(speed = mean(speed_z), weight = mean(wt_z))
+explosive <- prof$cluster[which.max(prof$speed)]
+slow      <- prof$cluster[which.min(prof$speed)]
+rest      <- prof %>% filter(!cluster %in% c(explosive, slow))
+big       <- rest$cluster[which.max(rest$weight)]
+
+nfl_clean <- nfl_clean %>%
+  mutate(archetype = case_when(cluster == explosive ~ "Explosive",
+                               cluster == slow      ~ "Slow movers",
+                               cluster == big       ~ "Big & strong",
+                               TRUE                 ~ "Light & quick"),
+         archetype = relevel(factor(archetype), ref = "Slow movers"),
+         pick_filled = ifelse(is.na(pick), 300, pick))
+
+arch_pos  <- glm(success ~ archetype + pos_group, data = nfl_clean, family = binomial)
+arch_pick <- glm(success ~ archetype + pos_group + log(pick_filled),
+                 data = nfl_clean, family = binomial)
+
+arch_or <- function(m, label) {
+  co <- summary(m)$coefficients
+  co <- co[grepl("^archetype", rownames(co)), , drop = FALSE]
+  data.frame(model = label, archetype = sub("archetype", "", rownames(co)),
+             odds_ratio = round(exp(co[, 1]), 2), p_value = signif(co[, 4], 3))
+}
+bind_rows(arch_or(arch_pos,  "Position only"),
+          arch_or(arch_pick, "Position + draft pick")) %>%
+  kable(row.names = FALSE,
+        caption = "Odds of becoming a starter vs slow movers, before and after controlling for draft pick")
+```
+
+Adjusting only for position, explosive athletes have about 3 times the odds of becoming starters that slow movers have. After also adjusting for draft pick, every archetype's odds ratio falls to about 1 and none is significant. The reported differences attenuate after adjustment for draft pick. This does not establish that draft position causally explains the differences.
+
+## Visualizing the clusters
+
+```{r pca}
+pca <- prcomp(clust_data)
+summary(pca)$importance[, 1:3]
+
+pca_df <- data.frame(pca$x[, 1:2], cluster = nfl_clean$cluster)
+ggplot(pca_df, aes(PC1, PC2, color = cluster)) +
+  geom_point(alpha = 0.3, size = 0.8) +
+  labs(title = "Athletic archetypes (k-means, PCA projection)") +
+  theme_minimal()
+```
+
+```{r cluster-by-pos, fig.height=5.5}
+nfl_clean %>%
+  group_by(pos_group, cluster) %>%
+  summarise(n = n(), pct_starter = mean(success == "yes") * 100, .groups = "drop") %>%
+  ggplot(aes(pos_group, pct_starter, fill = cluster)) +
+  geom_col(position = "dodge") +
+  labs(title = "Starter rate by athletic archetype and position",
+       y = "% who became 3+ year starters", x = NULL) +
+  theme_minimal()
+```
+
+# Supervised Models: Predicting Multi-Year Starters
+
+## Train/test split
+
+The models train on **2000–2015** draft classes and are tested on **2016–2019**. This time-based split mimics real use (predicting a new class from past ones) and avoids leakage between years.
+
+Three feature sets are compared:
+
+- **Combine only**: position-adjusted drill z-scores, missing-drill flags, position group
+- **Draft only (baseline)**: draft pick and position group, with no combine data. This is the benchmark the Combine has to beat: it summarizes teams’ selection decisions
+- **Combine + draft pick**: adds where the player was drafted (undrafted = pick 300), measuring how much NFL teams already know beyond the Combine
+
+```{r split}
+miss_cols <- paste0(drills, "_miss")
+combine_feats <- c(z_cols, miss_cols, "pos_group")
+
+model_df <- nfl_clean %>%
+  mutate(pos_group = factor(pos_group),
+         pick_filled = ifelse(is.na(pick), 300, pick))
+
+train <- model_df %>% filter(season.x <= 2015)
+test  <- model_df %>% filter(season.x >= 2016)
+# Refit position-specific scaling on training observations only.
+for (dv in drills) {
+  stats <- train %>% group_by(pos_group) %>% summarise(mu = mean(.data[[dv]], na.rm=TRUE), sig = sd(.data[[dv]], na.rm=TRUE), .groups="drop")
+  for (part in c("train", "test")) {
+    x <- get(part)
+    idx <- match(x$pos_group, stats$pos_group)
+    z <- (x[[dv]] - stats$mu[idx]) / stats$sig[idx]
+    z[!is.finite(z)] <- 0
+    x[[paste0(dv,"_z")]] <- z
+    assign(part, x)
+  }
+}
+
+c(train = nrow(train), test = nrow(test))
+
+f_combine <- as.formula(paste("success ~", paste(combine_feats, collapse = " + ")))
+f_full    <- update(f_combine, . ~ . + pick_filled)
+f_draft   <- success ~ pick_filled + pos_group
+
+auc_of <- function(probs) as.numeric(auc(roc(test$success, probs, levels = c("no", "yes"), direction = "<", quiet = TRUE)))
+```
+
+## Model fitting
+
+```{r models}
+# Logistic regression
+logit_A <- glm(f_combine, data = train, family = binomial)
+logit_B <- glm(f_full,    data = train, family = binomial)
+p_logit_A <- predict(logit_A, test, type = "response")
+p_logit_B <- predict(logit_B, test, type = "response")
+logit_D <- glm(f_draft,   data = train, family = binomial)
+p_logit_D <- predict(logit_D, test, type = "response")
+
+# Random forest
+rf_A <- ranger(f_combine, data = train, num.trees = 500, min.node.size = 10,
+               probability = TRUE, importance = "permutation")
+rf_B <- ranger(f_full, data = train, num.trees = 500, min.node.size = 10,
+               probability = TRUE, importance = "permutation")
+p_rf_A <- predict(rf_A, test)$predictions[, "yes"]
+p_rf_B <- predict(rf_B, test)$predictions[, "yes"]
+rf_D <- ranger(f_draft, data = train, num.trees = 500, min.node.size = 10,
+               probability = TRUE)
+p_rf_D <- predict(rf_D, test)$predictions[, "yes"]
+```
+
+## Results
+
+```{r results}
+results <- data.frame(
+  model = c("Logistic — combine only", "Random forest — combine only",
+            "Logistic — draft only (baseline)", "Random forest — draft only (baseline)",
+            "Logistic — combine + pick", "Random forest — combine + pick"),
+  test_AUC = round(c(auc_of(p_logit_A), auc_of(p_rf_A),
+                     auc_of(p_logit_D), auc_of(p_rf_D),
+                     auc_of(p_logit_B), auc_of(p_rf_B)), 3)
+)
+results$gain_over_draft_only <- round(results$test_AUC -
+  max(auc_of(p_logit_D), auc_of(p_rf_D)), 3)
+kable(results, caption = "Test-set AUC (2016–2019 classes)")
+```
+
+The table above reports the updated classification results. Compare each combined model with its corresponding draft-only baseline and the strongest draft-only model.
+
+```{r roc}
+plot(roc(test$success, p_rf_A, quiet = TRUE), col = "steelblue",
+     main = "ROC: who becomes a 3+ year starter")
+plot(roc(test$success, p_logit_D, quiet = TRUE), col = "darkgreen", lty = 2, add = TRUE)
+plot(roc(test$success, p_rf_B, quiet = TRUE), col = "darkred", add = TRUE)
+legend("bottomright", c("Combine only", "Draft only (baseline)", "Combine + draft pick"),
+       col = c("steelblue", "darkgreen", "darkred"), lty = c(1, 2, 1), lwd = 2)
+```
+
+## Confusion matrix
+
+Because only about 29% of players become multi-year starters, a cutoff of 0.3 is used instead of 0.5.
+
+```{r confusion}
+cutoff <- 0.3
+cm <- table(predicted = ifelse(p_rf_A > cutoff, "yes", "no"), actual = test$success)
+cm
+cat("Accuracy:", round(sum(diag(cm)) / sum(cm), 3), "\n")
+```
+
+## Evaluation beyond AUC
+
+Only about 26% of test players became multi-year starters, so accuracy alone is misleading: predicting "no" for everyone would score 74%. This section reports precision, recall, F1 and false-positive rate at the 0.30 cutoff, precision-recall AUC for every model, and confidence intervals with a formal test of whether the Combine adds anything to draft pick.
+
+```{r eval-extra}
+tp <- cm["yes", "yes"]; fp <- cm["yes", "no"]; fn <- cm["no", "yes"]; tn <- cm["no", "no"]
+precision <- tp / (tp + fp); recall <- tp / (tp + fn)
+data.frame(precision = precision, recall = recall,
+           F1 = 2 * precision * recall / (precision + recall),
+           false_positive_rate = fp / (fp + tn)) %>%
+  round(3) %>%
+  kable(caption = "Combine-only random forest at a 0.30 cutoff")
+
+# Precision-recall AUC (average precision); a random model scores the starter rate
+pr_auc <- function(probs, actual = test$success == "yes") {
+  o <- order(probs, decreasing = TRUE); a <- actual[o]
+  sum((cumsum(a) / seq_along(a))[a]) / sum(a)
+}
+data.frame(
+  model = results$model,
+  PR_AUC = round(c(pr_auc(p_logit_A), pr_auc(p_rf_A), pr_auc(p_logit_D),
+                   pr_auc(p_rf_D), pr_auc(p_logit_B), pr_auc(p_rf_B)), 3)
+) %>% kable(caption = sprintf("Precision-recall AUC (random baseline = %.2f)",
+                              mean(test$success == "yes")))
+
+# 95% confidence intervals for AUC (DeLong)
+roc_A <- roc(test$success, p_rf_A, quiet = TRUE)
+roc_D <- roc(test$success, p_logit_D, quiet = TRUE)
+roc_B <- roc(test$success, p_logit_B, quiet = TRUE)
+ci.auc(roc_A)   # combine-only random forest
+ci.auc(roc_D)   # draft-only logistic
+
+# Does adding the Combine to draft pick improve AUC? (paired DeLong test)
+roc.test(roc_B, roc_D, paired = TRUE)
+roc.test(roc(test$success, p_rf_B, direction="<", quiet=TRUE), roc(test$success, p_rf_D, direction="<", quiet=TRUE), paired=TRUE)
+```
+
+The confidence intervals and paired tests quantify uncertainty in the classification comparisons.
+
+## Logistic regression coefficients
+
+```{r logit-coef}
+coef_tbl <- summary(logit_A)$coefficients
+kable(round(coef_tbl[order(coef_tbl[, 4]), ][1:12, ], 4),
+      caption = "Most significant predictors (combine-only logistic model)")
+```
+
+## Feature importance
+
+```{r importance}
+imp <- sort(rf_A$variable.importance, decreasing = TRUE)
+data.frame(feature = names(imp), importance = imp) %>%
+  head(12) %>%
+  ggplot(aes(reorder(feature, importance), importance)) +
+  geom_col(fill = "steelblue") + coord_flip() +
+  labs(title = "Random forest feature importance (combine only)", x = NULL) +
+  theme_minimal()
+```
+
+Position-adjusted 40-yard dash and weight were the strongest signals. In the logistic model, being 1 SD faster than the position average in the 40 multiplies the odds of becoming a starter by about 1.6, and being 1 SD heavier by about 1.4.
+
+# Model 2: Predicting Career Value
+
+We evaluate weighted career Approximate Value (w_av) among drafted players with observed outcomes. The accompanying Python script uses the same 2000–2015 training and 2016–2019 test years, with training-only standardization. Missing career outcomes are excluded rather than assumed to be zero. Ridge, random forest and XGBoost are compared across three feature sets, each including position. Draft information is represented by log overall pick. Hyperparameters are fixed for this comparison; no test-set tuning is performed.
+
+```{r regression-results}
+reg <- read_csv("ist707_regression_results.csv", show_col_types=FALSE)
+kable(reg, digits=3, caption="Held-out career value regression")
+```
+
+The draft-only Ridge model achieved RMSE 16.885, MAE 12.757 and R² 0.339. XGBoost with draft information alone achieved RMSE 17.013 and MAE 12.871; adding Combine information yielded RMSE 17.029 and MAE 12.957. Random forest improved over its own draft-only baseline when Combine measurements were added, but did not surpass the strongest draft-only model. The combined Ridge model had a slightly lower MAE but higher RMSE than draft-only Ridge. Consequently, the evidence does not demonstrate consistent incremental predictive value from Combine results. These are point estimates, not evidence of statistical equivalence.
+
+# Conclusions and practical implications
+
+The Combine offers useful standardized information about athletic ability. The exploratory analysis identifies interpretable profiles with different observed starter rates, but these differences should not be interpreted as causal. The classification results should be read from the regenerated tables above after training-only preprocessing. For continuous career value, draft position is substantially more informative than Combine measurements alone. The practical implication is that athletic testing is best used as one component of prospect evaluation rather than as a standalone career forecast. Our strict benchmark does not support a consistent improvement beyond draft position in the regression experiment.
+
+## Limitations and future work
+
+The starter classification assumes unmatched career outcomes are zero, potentially mislabeling successful undrafted players. A drafted-only sensitivity analysis and improved career linkage would help address this. Missing drills may reflect injury, choice or other factors that are not observed. Career value accumulates over time, so newer cohorts may have shorter observation windows; a fixed first-five-season outcome would improve comparability. Draft position also reflects scouting and opportunities, and is not available for pre-draft predictions. Future work should include college production, film-derived traits, injuries and team context, and use rolling-year validation and paired uncertainty estimates for regression differences.
+
+# References
+
+Breiman, L. (2001). Random forests. *Machine Learning, 45*, 5–32. https://doi.org/10.1023/A:1010933404324
+
+Chen, T., & Guestrin, C. (2016). XGBoost: A scalable tree boosting system. *Proceedings of the 22nd ACM SIGKDD International Conference on Knowledge Discovery and Data Mining*, 785–794. https://doi.org/10.1145/2939672.2939785
+
+Kuzmits, F. E., & Adams, A. J. (2008). The NFL Combine: Does it predict performance in the National Football League? *Journal of Strength and Conditioning Research, 22*(6), 1721–1727. https://doi.org/10.1519/JSC.0b013e318185f09d
+
+Massey, C., & Thaler, R. H. (2013). The loser's curse: Decision making and market efficiency in the National Football League draft. *Management Science, 59*(7), 1479–1495. https://doi.org/10.1287/mnsc.1120.1657
+
+Rousseeuw, P. J. (1987). Silhouettes: A graphical aid to the interpretation and validation of cluster analysis. *Journal of Computational and Applied Mathematics, 20*, 53–65. https://doi.org/10.1016/0377-0427(87)90125-7
